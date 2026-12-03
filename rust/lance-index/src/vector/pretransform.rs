@@ -152,6 +152,10 @@ impl VectorIndex for PreTransformIndex {
             .await
     }
 
+    fn stores_element_index(&self) -> bool {
+        self.inner.stores_element_index()
+    }
+
     fn score_prepared_partition_rows(
         &self,
         prepared: PreparedPartitionRows,
@@ -495,6 +499,7 @@ mod tests {
             queries.iter().for_each(|query| self.record_query(query));
             Ok(PreparedPartitionRows {
                 size_bytes: 0,
+                match_elements: false,
                 handle: Box::new(()),
             })
         }

@@ -78,10 +78,10 @@ use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, Index, IndexType, pb,
     vector::{
-        ApproxMode, DISTANCE_TYPE_KEY, PartitionRowDistances, PartitionSearchControl,
-        PartitionSearchResult, PreparedPartitionRows, PreparedPartitionSearchHandle, Query,
-        VECTOR_RESULT_SCHEMA, ivf::storage::IVF_METADATA_KEY, quantizer::Quantization,
-        storage::IvfQuantizationStorage, v3::subindex::IvfSubIndex,
+        ApproxMode, DISTANCE_TYPE_KEY, ELEMENT_INDEX_COLUMN, PartitionRowDistances,
+        PartitionSearchControl, PartitionSearchResult, PreparedPartitionRows,
+        PreparedPartitionSearchHandle, Query, VECTOR_RESULT_SCHEMA, ivf::storage::IVF_METADATA_KEY,
+        quantizer::Quantization, storage::IvfQuantizationStorage, v3::subindex::IvfSubIndex,
     },
 };
 use lance_index::{INDEX_METADATA_SCHEMA_KEY, IndexMetadata};
@@ -978,6 +978,44 @@ impl PartitionRows {
                 closest
             })
             .collect()
+    }
+
+    /// [`Self::min_per_row`], and with `storage` the element index of each
+    /// row's closest vector.
+    fn score(
+        &self,
+        storage: Option<&impl VectorStore>,
+        distance: impl Fn(u32) -> f32,
+    ) -> (Vec<f32>, Option<Vec<u32>>) {
+        let Some(storage) = storage else {
+            return (self.min_per_row(distance), None);
+        };
+        let (distances, offsets) = self.closest_per_row(distance);
+        let elements = offsets
+            .into_iter()
+            .map(|offset| storage.element_index(offset).unwrap_or_default())
+            .collect();
+        (distances, Some(elements))
+    }
+
+    /// [`Self::min_per_row`], with the offset of each row's closest vector.
+    /// Ties go to the first offset.
+    fn closest_per_row(&self, distance: impl Fn(u32) -> f32) -> (Vec<f32>, Vec<u32>) {
+        let mut start = 0;
+        self.group_ends
+            .iter()
+            .map(|&end| {
+                let end = end as usize;
+                let closest = self.offsets[start..end]
+                    .iter()
+                    .map(|&offset| (distance(offset), offset))
+                    .fold((f32::INFINITY, self.offsets[start]), |best, next| {
+                        if next.0 < best.0 { next } else { best }
+                    });
+                start = end;
+                closest
+            })
+            .unzip()
     }
 }
 
@@ -3346,6 +3384,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         Ok(batch)
     }
 
+    fn stores_element_index(&self) -> bool {
+        self.storage
+            .reader()
+            .schema()
+            .field(ELEMENT_INDEX_COLUMN)
+            .is_some()
+    }
+
     async fn prepare_partition_rows(
         &self,
         partition_id: usize,
@@ -3378,6 +3424,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             .collect::<Result<Vec<_>>>()?;
         Ok(PreparedPartitionRows {
             size_bytes: part_entry.size_bytes(),
+            match_elements: false,
             handle: Box::new(PartitionRowsScan::<S, Q> {
                 partition_id,
                 part_entry,
@@ -3394,6 +3441,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         prepared: PreparedPartitionRows,
         metrics: &dyn MetricsCollector,
     ) -> Result<PartitionRowDistances> {
+        let match_elements = prepared.match_elements;
         let PartitionRowsScan {
             partition_id,
             part_entry,
@@ -3409,6 +3457,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             return Ok(PartitionRowDistances {
                 row_ids: Arc::from([]),
                 distances: vec![Vec::new(); queries.len()],
+                elements: None,
             });
         }
         let _search_timer = IndexTimer::new(metrics, IndexTiming::Search);
@@ -3416,6 +3465,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let mask = (!pre_filter.is_empty()).then(|| pre_filter.mask());
         let rows = PartitionRows::new(storage.row_ids(), mask.as_deref());
         metrics.record_comparisons(rows.num_vectors() * queries.len());
+        let match_elements =
+            match_elements && rows.num_vectors() > 0 && storage.element_index(0).is_some();
+        let elements_of = match_elements.then_some(storage);
         let rotated_partition_centroid =
             rotated_partition_centroid_slice(self.rq_search_cache.as_deref(), partition_id);
         let distances = self.scratch_pool.with_scratch(|scratch| {
@@ -3443,7 +3495,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                     // Score as a FLAT sub-index search does: every row in one
                     // batch when nothing is filtered, else row by row.
                     Ok(if mask.is_some() {
-                        rows.min_per_row(|offset| dist_calc.distance(offset))
+                        rows.score(elements_of, |offset| dist_calc.distance(offset))
                     } else {
                         dist_calc.distance_all_with_scratch(
                             storage.len(),
@@ -3452,14 +3504,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                             &mut scratch.u8,
                             &mut scratch.u32,
                         );
-                        rows.min_per_row(|offset| scratch.distances[offset as usize])
+                        rows.score(elements_of, |offset| scratch.distances[offset as usize])
                     })
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
+        let (distances, elements): (Vec<_>, Vec<_>) = distances.into_iter().unzip();
         Ok(PartitionRowDistances {
             row_ids: rows.row_ids,
             distances,
+            elements: elements.into_iter().collect(),
         })
     }
 

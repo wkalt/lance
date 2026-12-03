@@ -40,8 +40,8 @@ use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
-use lance_index::vector::{DIST_COL, Query};
-use lance_linalg::distance::MetricType;
+use lance_index::vector::{DIST_COL, MATCH_INDEX_COL, Query};
+use lance_linalg::distance::{DistanceType, MetricType};
 use lance_select::RowAddrMask;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
@@ -54,9 +54,11 @@ use crate::index::vector::utils::{
     validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
+use crate::io::exec::knn::warp::{
+    WarpExec, WarpParams, warp_stores_elements, warp_supports_segments,
+};
 use crate::io::exec::knn::{
-    BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
+    BatchRefineExec, KnnBatchParams, MatchIndexExec, MultivectorScoringExec, QUERY_INDEX_COL,
     knn_empty_result_schema, new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
@@ -138,14 +140,49 @@ impl Scanner {
             };
 
             filter_plan.disable_refine();
-            Ok(source)
+            self.append_match_index(source, query).await
         } else {
             log::trace!("source is a vector search (postfilter)");
             // If we are postfiltering then we can't use scalar indices for the filter
             // and will need to run the postfilter in memory
             filter_plan.make_refine_only();
-            self.vector_search(&ExprFilterPlan::default(), query).await
+            let source = self
+                .vector_search(&ExprFilterPlan::default(), query)
+                .await?;
+            self.append_match_index(source, query).await
         }
+    }
+
+    /// With [`Self::with_match_index`], make sure the search output carries
+    /// `_match_index`: where the index did not report it, read the result
+    /// rows' vectors and score them exactly.
+    async fn append_match_index(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        q: &Query,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.match_index || plan.schema().column_with_name(MATCH_INDEX_COL).is_some() {
+            return Ok(plan);
+        }
+        let (vector_type, _) = get_vector_type(self.dataset.schema(), &q.column)?;
+        if !matches!(vector_type, DataType::List(_)) || self.is_batch_nearest {
+            return Err(Error::invalid_input(format!(
+                "match index needs one query on a multivector column, but {} is {vector_type}",
+                q.column
+            )));
+        }
+        let metric = self.flat_metric(q).await?;
+        let vector_projection = self
+            .dataset
+            .empty_projection()
+            .union_column(&q.column, OnMissing::Error)?;
+        let plan = self.take(plan, vector_projection)?;
+        Ok(Arc::new(MatchIndexExec::try_new(
+            plan,
+            &q.column,
+            q.key.clone(),
+            metric,
+        )?))
     }
 
     // ANN/KNN search execution node with optional prefilter
@@ -572,11 +609,17 @@ impl Scanner {
                 DataType::List(_) => {
                     // XTR remains for the indices WARP cannot search.
                     if warp_supports_segments(&self.dataset, &q.column, &index_segments).await? {
+                        // Rows scored exactly afterwards get their match there.
+                        let match_elements = self.match_index
+                            && !rescored_exactly
+                            && warp_stores_elements(&self.dataset, &q.column, &index_segments)
+                                .await?;
                         self.multivec_warp_ann(
                             &q,
                             &index_segments,
                             filter_plan,
                             overlay_block.clone(),
+                            match_elements,
                         )
                         .await?
                     } else {
@@ -1275,11 +1318,9 @@ impl Scanner {
     }
 
     /// Add a knn search node to the input plan
-    pub(super) async fn flat_knn(
-        &self,
-        input: Arc<dyn ExecutionPlan>,
-        q: &Query,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+    /// The metric an exact scoring of `q` uses: the query's, else the column
+    /// index's, else the column type's default.
+    async fn flat_metric(&self, q: &Query) -> Result<DistanceType> {
         let (_, element_type) = get_vector_type(self.dataset.schema(), &q.column)?;
         let mut metric_type = q.metric_type;
         // Ranking FTS hits still needs the index's metric, even though the rows
@@ -1310,6 +1351,15 @@ impl Scanner {
         }
         let metric_type = metric_type.unwrap_or_else(|| default_distance_type_for(&element_type));
         validate_distance_type_for(metric_type, &element_type)?;
+        Ok(metric_type)
+    }
+
+    pub(super) async fn flat_knn(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        q: &Query,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let metric_type = self.flat_metric(q).await?;
         let input = if self.is_batch_nearest {
             Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
         } else {
@@ -1601,9 +1651,11 @@ impl Scanner {
         index: &[IndexMetadata],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
+        match_elements: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
         let params = WarpParams {
+            match_elements,
             // WARP probes a fixed count rather than expanding until k results
             // are found, so an explicit ceiling is its default budget.
             nprobe: q.maximum_nprobes.unwrap_or(DEFAULT_WARP_NPROBE),
